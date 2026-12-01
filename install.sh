@@ -13,6 +13,8 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 STATE_FILE="${WW_DIR}/tunnel.env"
 REPO="radkesvat/WaterWall"
 MAX_PORTS=400
+# Pre-opened idle tunnel connections per port (Reverse mode). Higher = faster new connections.
+MIN_UNUSED="${MIN_UNUSED:-64}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
@@ -183,9 +185,9 @@ write_core_json() {
 {
   "log": {
     "path": "log/",
-    "core":    { "loglevel": "INFO", "file": "core.log",    "console": true },
-    "network": { "loglevel": "WARN", "file": "network.log", "console": true },
-    "dns":     { "loglevel": "WARN", "file": "dns.log",     "console": true }
+    "core":    { "loglevel": "INFO",  "file": "core.log",    "console": true },
+    "network": { "loglevel": "ERROR", "file": "network.log", "console": false },
+    "dns":     { "loglevel": "ERROR", "file": "dns.log",     "console": false }
   },
   "dns": {},
   "misc": {
@@ -228,7 +230,7 @@ cfg_rev_client_tcp() { # user_port tunnel_port iran_ip
       "settings": { "nodelay": true, "address": "127.0.0.1", "port": $p } },
     { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "core_out" },
     { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "reverse_client" },
-    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": 16 }, "next": "iran_out" },
+    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $MIN_UNUSED }, "next": "iran_out" },
     { "name": "iran_out", "type": "TcpConnector",
       "settings": { "nodelay": true, "address": "$iran", "port": $t } }
   ]
@@ -267,7 +269,7 @@ cfg_rev_client_udp() { # user_port tunnel_port iran_ip
     { "name": "udp_over_tcp", "type": "UdpOverTcpServer", "settings": {}, "next": "core_out_udp" },
     { "name": "bridge1", "type": "Bridge", "settings": { "pair": "bridge2" }, "next": "udp_over_tcp" },
     { "name": "bridge2", "type": "Bridge", "settings": { "pair": "bridge1" }, "next": "reverse_client" },
-    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": 16 }, "next": "iran_out" },
+    { "name": "reverse_client", "type": "ReverseClient", "settings": { "minimum-unused": $MIN_UNUSED }, "next": "iran_out" },
     { "name": "iran_out", "type": "TcpConnector",
       "settings": { "nodelay": true, "address": "$iran", "port": $t } }
   ]
@@ -388,6 +390,9 @@ ExecStart=$WW_DIR/Waterwall
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
 
 [Install]
 WantedBy=multi-user.target
@@ -406,14 +411,71 @@ open_firewall() { # proto port...
 }
 
 tune_sysctl() {
+  # Load BBR now and on every boot (without the module the sysctl is silently ignored)
+  modprobe tcp_bbr 2>/dev/null
+  echo tcp_bbr > /etc/modules-load.d/waterwall-bbr.conf
   cat > /etc/sysctl.d/99-waterwall.conf <<'EOF'
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_fastopen = 3
+# ---- WaterWall speed tuning ----
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+# big buffers for high-latency Iran <-> Kharej links
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.ipv4.tcp_rmem = 4096 1048576 67108864
+net.ipv4.tcp_wmem = 4096 1048576 67108864
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.core.netdev_max_backlog = 65536
+# fixes stalls caused by broken PMTU / MTU black holes on the route
+net.ipv4.tcp_mtu_probing = 1
+# do not drop speed after short idle periods
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+# many concurrent connections
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65000
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+fs.file-max = 2097152
 EOF
   sysctl --system >/dev/null 2>&1 || true
+  if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == bbr ]]; then
+    ok "Speed tuning applied (BBR active)."
+  else
+    warn "Speed tuning applied, but BBR is not supported by this kernel."
+  fi
+}
+
+# Re-apply tuning and regenerate configs of an existing tunnel (no re-entering values)
+optimize_existing() {
+  clear; echo -e "${BOLD}=== Optimize Existing Tunnel ===${NC}"
+  if [[ ! -f $STATE_FILE ]]; then
+    warn "No tunnel installed."
+    return
+  fi
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+  parse_ports "$PORTS" || { err "Saved ports are invalid."; return; }
+  generate_configs "$ROLE" "$MODE" "$UDP" "$BASE" "$PEER"
+  tune_sysctl
+  create_service
+  sleep 2
+  if systemctl is-active --quiet "$SERVICE_NAME"; then
+    ok "Tunnel restarted with optimized settings."
+  else
+    err "Service did not start -> journalctl -u $SERVICE_NAME -n 50"
+  fi
+  [[ $MODE == direct ]] && warn "Direct mode opens a new Iran->Kharej handshake per user connection. Reverse mode is faster for browsing."
+  info "Run this option on BOTH servers."
 }
 
 # ---------------------------------------------------------------------
@@ -650,7 +712,7 @@ uninstall_tunnel() {
   rm -f "$SERVICE_FILE"
   systemctl daemon-reload
   rm -rf "$WW_DIR"
-  rm -f /etc/sysctl.d/99-waterwall.conf
+  rm -f /etc/sysctl.d/99-waterwall.conf /etc/modules-load.d/waterwall-bbr.conf
   ok "Tunnel removed and WaterWall uninstalled."
 }
 
@@ -673,6 +735,7 @@ main_menu() {
     echo "  2) Install Client  (Kharej)"
     echo "  3) Status"
     echo "  4) Remove & Uninstall Tunnel"
+    echo "  5) Optimize Existing Tunnel (speed fix, no reinstall)"
     echo "  0) Exit"
     echo
     local c; read -rp "Select an option: " c
@@ -681,6 +744,7 @@ main_menu() {
       2) install_client; pause ;;
       3) show_status ;;
       4) uninstall_tunnel; pause ;;
+      5) optimize_existing; pause ;;
       0) exit 0 ;;
       *) err "Invalid option"; sleep 1 ;;
     esac
