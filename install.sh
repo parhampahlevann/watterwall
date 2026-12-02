@@ -113,30 +113,53 @@ local_ips() {
 # ---------------------------------------------------------------------
 profile_vars() {   # sets MIN_UNUSED NICE_LVL for $PROFILE
   case $PROFILE in
-    fast)   MIN_UNUSED=32;  NICE_LVL=-5  ;;
-    gaming) MIN_UNUSED=64;  NICE_LVL=-15 ;;
-    speed)  MIN_UNUSED=64;  NICE_LVL=-10 ;;
-    turbo)  MIN_UNUSED=128; NICE_LVL=-15 ;;
-    *)      PROFILE=speed; MIN_UNUSED=64; NICE_LVL=-10 ;;
+    fast)    MIN_UNUSED=32;  NICE_LVL=-5  ;;
+    gaming)  MIN_UNUSED=64;  NICE_LVL=-15 ;;
+    speed)   MIN_UNUSED=64;  NICE_LVL=-10 ;;
+    turbo)   MIN_UNUSED=128; NICE_LVL=-15 ;;
+    *)       PROFILE=default; MIN_UNUSED=16; NICE_LVL=0 ;;
   esac
 }
 
 choose_profile() {
   echo
   echo -e "${BOLD}Performance profile:${NC}"
-  echo "  1) fast    - light & very fast connect, low ping and jitter"
-  echo "  2) gaming  - lowest ping/jitter/latency, stable"
-  echo "  3) speed   - maximum bandwidth, stable            [default]"
-  echo "  4) turbo   - maximum bandwidth + low latency (more CPU/RAM)"
-  local c; read -rp "Select [3]: " c
-  case "${c:-3}" in
-    1) PROFILE=fast ;; 2) PROFILE=gaming ;; 4) PROFILE=turbo ;; *) PROFILE=speed ;;
+  echo "  1) default - no profile, same as first script version (BBR only)  [default]"
+  echo "  2) fast    - light & very fast connect, low ping and jitter"
+  echo "  3) gaming  - lowest ping/jitter/latency, stable"
+  echo "  4) speed   - maximum bandwidth, stable"
+  echo "  5) turbo   - maximum bandwidth + low latency (more CPU/RAM)"
+  local c; read -rp "Select [1]: " c
+  case "${c:-1}" in
+    2) PROFILE=fast ;; 3) PROFILE=gaming ;; 4) PROFILE=speed ;; 5) PROFILE=turbo ;;
+    *) PROFILE=default ;;
   esac
   profile_vars
 }
 
+# default profile = exact values of the first script version
+write_default_sysctl() {
+  cat > "$SYSCTL_FILE" <<'EOF'
+# ---- WaterWall tuning, profile: default ----
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_fastopen = 3
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+}
+
 apply_sysctl() {
   local rmax rdef tcpr tcpw lowat backlog ka busy="" extra=""
+  modprobe tcp_bbr 2>/dev/null
+  echo tcp_bbr > /etc/modules-load.d/waterwall-bbr.conf 2>/dev/null
+
+  if [[ $PROFILE == default ]]; then
+    write_default_sysctl
+    finish_sysctl
+    return
+  fi
+
   case $PROFILE in
     fast)
       rmax=16777216; rdef=262144
@@ -160,9 +183,6 @@ apply_sysctl() {
       extra=$'net.ipv4.tcp_autocorking = 0' ;;
   esac
   read -r ka_t ka_i ka_p <<< "$ka"
-
-  modprobe tcp_bbr 2>/dev/null
-  echo tcp_bbr > /etc/modules-load.d/waterwall-bbr.conf 2>/dev/null
 
   cat > "$SYSCTL_FILE" <<EOF
 # ---- WaterWall tuning, profile: $PROFILE ----
@@ -195,6 +215,10 @@ fs.file-max = 2097152
 $busy
 $extra
 EOF
+  finish_sysctl
+}
+
+finish_sysctl() {
   if [[ ${IPV6:-0} == 1 ]]; then
     printf 'net.ipv6.conf.all.disable_ipv6 = 0\nnet.ipv6.conf.default.disable_ipv6 = 0\n' >> "$SYSCTL_FILE"
   fi
@@ -289,16 +313,18 @@ mk_cfg() { # name node...
 }
 
 write_core_json() {
-  local list="" f
+  local list="" f nl="ERROR" nc="false"
+  # default profile keeps the first version's log settings
+  [[ $PROFILE == default ]] && { nl="WARN"; nc="true"; }
   for f in "$@"; do list+="\"$f\", "; done
   list=${list%, }
   cat > "$WW_DIR/core.json" <<EOF
 {
   "log": {
     "path": "log/",
-    "core":    { "loglevel": "INFO",  "file": "core.log",    "console": true },
-    "network": { "loglevel": "ERROR", "file": "network.log", "console": false },
-    "dns":     { "loglevel": "ERROR", "file": "dns.log",     "console": false }
+    "core":    { "loglevel": "INFO", "file": "core.log",    "console": true },
+    "network": { "loglevel": "$nl", "file": "network.log", "console": $nc },
+    "dns":     { "loglevel": "$nl", "file": "dns.log",     "console": $nc }
   },
   "dns": {},
   "misc": { "workers": 0, "ram-profile": "server", "libs-path": "libs/" },
@@ -442,11 +468,9 @@ Type=simple
 WorkingDirectory=$WW_DIR
 ExecStart=$WW_DIR/Waterwall
 Restart=always
-RestartSec=2
+RestartSec=$( [[ $PROFILE == default ]] && echo 3 || echo 2 )
 LimitNOFILE=1048576
-Nice=$NICE_LVL
-IOSchedulingClass=best-effort
-IOSchedulingPriority=0
+$( [[ $NICE_LVL != 0 ]] && printf 'Nice=%s\nIOSchedulingClass=best-effort\nIOSchedulingPriority=0' "$NICE_LVL" )
 
 [Install]
 WantedBy=multi-user.target
@@ -815,7 +839,7 @@ main_menu() {
     echo "  1) Install Server  (Iran)"
     echo "  2) Install Client  (Kharej)"
     echo "  3) Status"
-    echo "  4) Change Profile  (fast / gaming / speed / turbo)"
+    echo "  4) Change Profile  (default / fast / gaming / speed / turbo)"
     echo "  5) Update WaterWall Core"
     echo "  6) Remove & Uninstall Tunnel"
     echo "  0) Exit"
